@@ -57,4 +57,11 @@ interface TokenStorageInterface
      * @return bool True if the token existed and was deleted, false otherwise.
      */
     public function consumeToken(string $token, ?string $key = null): bool;
+
+    /**
+     * Delete every token.
+     *
+     * @return void
+     */
+    public function clear(): void;
 }

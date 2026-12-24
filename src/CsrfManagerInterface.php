@@ -29,5 +29,13 @@ interface CsrfManagerInterface
      * @param null|string $key
      * @return bool
      */
-    public function isValid(string $token, ?string $key = null): bool;
+    public function isValid(#[\SensitiveParameter] string $token, ?string $key = null): bool;
+
+    /**
+     * Forget every token. To be called when the user logs in or out: a token obtained before must
+     * not remain valid afterwards.
+     *
+     * @return void
+     */
+    public function clear(): void;
 }
