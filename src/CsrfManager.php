@@ -27,8 +27,13 @@ class CsrfManager implements CsrfManagerInterface
         return $this->storage->getToken($key);
     }
 
-    public function isValid(string $token, ?string $key = null): bool
+    public function isValid(#[\SensitiveParameter] string $token, ?string $key = null): bool
     {
         return $this->storage->consumeToken($token, $key);
+    }
+
+    public function clear(): void
+    {
+        $this->storage->clear();
     }
 }

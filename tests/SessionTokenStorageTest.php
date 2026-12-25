@@ -18,6 +18,7 @@ class SessionTokenStorageTest extends TestCase
     {
         $_SESSION = [];
         $this->storage = new SessionTokenStorage();
+        $this->storage->clear();
     }
 
     protected function tearDown(): void
@@ -27,12 +28,15 @@ class SessionTokenStorageTest extends TestCase
 
     // --- Session lifecycle ---
 
-    public function testConstructorStartsSessionWhenNotActive(): void
+    public function testSessionStartsOnTheFirstUseOnly(): void
     {
         session_write_close();
+
+        $storage = new SessionTokenStorage();
+        $this->assertFalse($storage->consumeToken(''));
         $this->assertSame(PHP_SESSION_NONE, session_status());
 
-        new SessionTokenStorage();
+        $storage->getToken();
 
         $this->assertSame(PHP_SESSION_ACTIVE, session_status());
     }
@@ -60,7 +64,7 @@ class SessionTokenStorageTest extends TestCase
     public function testCustomSessionKeyDoesNotWriteToDefaultKey(): void
     {
         $_SESSION = [];
-        new SessionTokenStorage(new SessionConfig(sessionKey: '_custom_csrf'));
+        (new SessionTokenStorage(new SessionConfig(sessionKey: '_custom_csrf')))->clear();
 
         $this->assertArrayNotHasKey('_csrf_tokens', $_SESSION);
         $this->assertArrayHasKey('_custom_csrf', $_SESSION);
@@ -84,7 +88,7 @@ class SessionTokenStorageTest extends TestCase
         session_write_close();
         $this->assertSame(PHP_SESSION_NONE, session_status());
 
-        new SessionTokenStorage(new SessionConfig(name: 'TestApp'));
+        (new SessionTokenStorage(new SessionConfig(name: 'TestApp')))->clear();
 
         $this->assertSame('TestApp', session_name());
         $this->assertSame(PHP_SESSION_ACTIVE, session_status());
@@ -95,7 +99,7 @@ class SessionTokenStorageTest extends TestCase
         session_write_close();
         $this->assertSame(PHP_SESSION_NONE, session_status());
 
-        new SessionTokenStorage(new SessionConfig(cookieSecure: true, cookieHttponly: true, cookieSamesite: 'Strict'));
+        (new SessionTokenStorage(new SessionConfig(cookieSecure: true, cookieHttponly: true, cookieSamesite: 'Strict')))->clear();
 
         $params = session_get_cookie_params();
         $this->assertTrue($params['secure']);
@@ -108,7 +112,7 @@ class SessionTokenStorageTest extends TestCase
         session_write_close();
         $this->assertSame(PHP_SESSION_NONE, session_status());
 
-        new SessionTokenStorage(new SessionConfig(moduleName: 'files', cacheLimiter: 'nocache', cacheExpire: 180, cookieLifetime: 3600, cookiePath: '/app', cookieDomain: 'example.com'));
+        (new SessionTokenStorage(new SessionConfig(moduleName: 'files', cacheLimiter: 'nocache', cacheExpire: 180, cookieLifetime: 3600, cookiePath: '/app', cookieDomain: 'example.com')))->clear();
 
         $this->assertSame('nocache', session_cache_limiter());
         $this->assertSame(180, session_cache_expire());
@@ -125,7 +129,7 @@ class SessionTokenStorageTest extends TestCase
         $nameBefore = session_name();
 
         // NamedSessionStorage wants to set name='TestApp', but session is already active
-        new SessionTokenStorage(new SessionConfig(name: 'TestApp'));
+        (new SessionTokenStorage(new SessionConfig(name: 'TestApp')))->clear();
 
         // Name unchanged - applySessionConfig was skipped
         $this->assertSame($nameBefore, session_name());
@@ -421,5 +425,148 @@ class SessionTokenStorageTest extends TestCase
         $this->assertNull($this->storage->getToken('a'));
         $this->assertNull($this->storage->getToken('b[]'));
         $this->assertFalse($this->storage->hasToken('x', 'c'));
+    }
+
+    // --- Secure defaults and limits ---
+
+    public function testSecureCookieByDefault(): void
+    {
+        session_write_close();
+        ini_set('session.cookie_httponly', '0');
+        ini_set('session.cookie_samesite', '');
+        ini_set('session.use_strict_mode', '0');
+
+        (new SessionTokenStorage())->clear();
+
+        $params = session_get_cookie_params();
+        $this->assertTrue($params['httponly']);
+        $this->assertSame('Lax', $params['samesite']);
+        $this->assertSame('1', ini_get('session.use_strict_mode'));
+    }
+
+    public function testStricterPhpIniIsKept(): void
+    {
+        session_write_close();
+        ini_set('session.cookie_samesite', 'Strict');
+
+        (new SessionTokenStorage())->clear();
+
+        $this->assertSame('Strict', session_get_cookie_params()['samesite']);
+    }
+
+    public function testSavePathWithDepthIsAccepted(): void
+    {
+        session_write_close();
+        $before = (string) session_save_path();
+        $path = '0;600;' . sys_get_temp_dir();
+
+        try {
+            (new SessionTokenStorage(new SessionConfig(savePath: $path)))->clear();
+            $this->assertSame($path, session_save_path());
+        } finally {
+            session_write_close();
+            session_save_path($before);
+        }
+    }
+
+    public function testInvalidSavePathIsRefused(): void
+    {
+        session_write_close();
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        (new SessionTokenStorage(new SessionConfig(savePath: '/does/not/exist')))->clear();
+    }
+
+    public function testClearForgetsEveryToken(): void
+    {
+        $this->storage->setToken('a', 'form');
+        $this->storage->setToken('b', 'stack[]');
+
+        $this->storage->clear();
+
+        $this->assertFalse($this->storage->hasToken('a', 'form'));
+        $this->assertFalse($this->storage->hasToken('b', 'stack[]'));
+    }
+
+    public function testScalarKeyDoesNotEraseAStack(): void
+    {
+        $this->storage->setToken('stacked', 'form[]');
+
+        try {
+            $this->storage->setToken('scalar', 'form');
+            $this->fail('The stack would be lost.');
+        } catch (\LogicException) {
+            $this->assertTrue($this->storage->hasToken('stacked', 'form[]'));
+        }
+    }
+
+    public function testNumberOfNamesIsBounded(): void
+    {
+        for ($i = 0; $i < 150; $i++) {
+            $this->storage->setToken('token', "edit_$i");
+            $this->storage->setToken('main', 'main');
+        }
+
+        $this->assertCount(100, $_SESSION['_csrf_tokens']);
+        $this->assertTrue($this->storage->hasToken('main', 'main'));
+        $this->assertTrue($this->storage->hasToken('token', 'edit_149'));
+        $this->assertFalse($this->storage->hasToken('token', 'edit_0'));
+    }
+
+    public function testInvalidLimitsAreRefused(): void
+    {
+        $calls = [
+            static fn () => new SessionTokenStorage(defaultMaxTokens: 0),
+            static fn () => new SessionTokenStorage(ttl: 0),
+            fn () => $this->storage->setToken('token', 'form[0]'),
+        ];
+
+        foreach ($calls as $i => $call) {
+            try {
+                $call();
+                $this->fail("Call $i must be refused.");
+            } catch (\InvalidArgumentException $e) {
+                $this->assertNotSame('', $e->getMessage());
+            }
+        }
+    }
+
+    public function testSessionThatCannotBeStartedNeverRevealsItsPath(): void
+    {
+        session_write_close();
+        $before = (string) session_save_path();
+        session_set_save_handler(new class extends \SessionHandler {
+            public function open(string $path, string $name): bool
+            {
+                return false;
+            }
+        });
+        $path = 'tcp://cache:6379?auth=s3cret';
+
+        try {
+            (new SessionTokenStorage(new SessionConfig(savePath: $path)))->getToken();
+            $this->fail('Expected a RuntimeException.');
+        } catch (\RuntimeException $e) {
+            $this->assertStringContainsString('cannot be started', $e->getMessage());
+            $this->assertStringNotContainsString('s3cret', $e->getMessage());
+        } finally {
+            @session_abort();
+            session_module_name('files');
+            session_save_path($before);
+        }
+    }
+
+    public function testTheNameUsedLeastRecentlyIsForgottenFirst(): void
+    {
+        for ($i = 0; $i < 100; $i++) {
+            $this->storage->setToken('token', "edit_$i");
+        }
+        $this->storage->setToken('token', 'edit_0');
+        $this->storage->setToken('token', 'other');
+
+        $this->assertTrue($this->storage->hasToken('token', 'edit_0'));
+        $this->assertFalse($this->storage->hasToken('token', 'edit_1'));
+        $this->assertTrue($this->storage->hasToken('token', 'edit_2'));
     }
 }

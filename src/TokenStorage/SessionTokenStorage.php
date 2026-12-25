@@ -10,7 +10,7 @@ namespace G\Csrf\TokenStorage;
  * The session is started on demand, with the settings of the SessionConfig:
  *
  *   new SessionTokenStorage(new SessionConfig(
- *       name: '__Secure-app',
+ *       name: '__Host-app',
  *       cookieSecure: true,
  *       cookieHttponly: true,
  *       cookieSamesite: 'Strict',
@@ -21,50 +21,56 @@ namespace G\Csrf\TokenStorage;
  */
 class SessionTokenStorage implements TokenStorageInterface
 {
+    /** Names kept in a session, so that keys made from user data cannot fill it */
+    private const int MAX_NAMES = 100;
+    /** Default lifetime of an idle session (session.gc_maxlifetime): a longer one would be a lie */
+    private const int DEFAULT_TTL = 1440;
+    private const string FILES_MODULE = 'files';
+
     /**
      * @param SessionConfig $config Storage keys and session settings
      * @param int $defaultMaxTokens Default maximum number of tokens to store for stack keys (e.g. "form[5]")
      * when the max is not specified in the key.
      * @param int $ttl Time-to-live for tokens in seconds.
+     *
+     * @throws \InvalidArgumentException When the maximum or the TTL is below 1.
      */
     public function __construct(
         private readonly SessionConfig $config = new SessionConfig(),
         private readonly int $defaultMaxTokens = 10,
-        private readonly int $ttl = 1800,
+        private readonly int $ttl = self::DEFAULT_TTL,
     ) {
-        $this->ensureSession();
-
-        if (!isset($_SESSION[$this->config->sessionKey])) {
-            $_SESSION[$this->config->sessionKey] = [];
+        if ($defaultMaxTokens < 1 || $ttl < 1) {
+            throw new \InvalidArgumentException('The maximum number of tokens and the TTL must be at least 1.');
         }
     }
 
-    public function setToken(string $token, ?string $key = null): void
+    public function setToken(#[\SensitiveParameter] string $token, ?string $key = null): void
     {
         $tokens = $this->getTokens();
         [$name, $maxTokens] = $this->parseKey($key);
         $item = ['value' => $token, 'expires_at' => time() + $this->ttl];
 
-        if ($maxTokens === null) {
-            $tokens[$name] = $item;
-            $this->setTokens($tokens);
+        $stored = $tokens[$name] ?? null;
 
-            return;
-        }
-
-        // Detect type collision: scalar token already stored under the same name
-        if (isset($tokens[$name]['value'])) {
+        if ($stored !== null && isset($stored['value']) !== ($maxTokens === null)) {
             throw new \LogicException(
-                "Cannot use key '{$name}' as a stack: it already exists as a scalar token."
+                "Key '{$name}' is already in use: a name is either a single token or a stack, never both."
             );
         }
 
-        /** @var list<CsrfToken> $stack */
-        $stack = $tokens[$name] ?? [];
-        array_unshift($stack, $item);
+        // Removed first: the names stay sorted from the least to the most recently used
+        unset($tokens[$name]);
 
-        $tokens[$name] = array_slice($stack, 0, $maxTokens);
-        $this->setTokens($tokens);
+        if ($maxTokens === null) {
+            $tokens[$name] = $item;
+        } else {
+            /** @var list<CsrfToken> $stack */
+            $stack = $stored ?? [];
+            $tokens[$name] = array_slice([$item, ...$stack], 0, $maxTokens);
+        }
+
+        $this->setTokens(array_slice($tokens, -self::MAX_NAMES, null, true));
     }
 
     public function getToken(?string $key = null): ?string
@@ -72,8 +78,12 @@ class SessionTokenStorage implements TokenStorageInterface
         return $this->findCandidates($this->getTokens(), $key)[0]['value'] ?? null;
     }
 
-    public function hasToken(string $token, ?string $key = null): bool
+    public function hasToken(#[\SensitiveParameter] string $token, ?string $key = null): bool
     {
+        if ($token === '') {
+            return false;
+        }
+
         foreach ($this->findCandidates($this->getTokens(), $key) as $item) {
             if (hash_equals($item['value'], $token)) {
                 return true;
@@ -83,13 +93,23 @@ class SessionTokenStorage implements TokenStorageInterface
         return false;
     }
 
-    public function deleteToken(string $token, ?string $key = null): void
+    public function deleteToken(#[\SensitiveParameter] string $token, ?string $key = null): void
     {
         $this->consumeToken($token, $key);
     }
 
-    public function consumeToken(string $token, ?string $key = null): bool
+    public function clear(): void
     {
+        $this->setTokens([]);
+    }
+
+    public function consumeToken(#[\SensitiveParameter] string $token, ?string $key = null): bool
+    {
+        // No token at all: a robot must not get a session file for each of its requests
+        if ($token === '') {
+            return false;
+        }
+
         $tokens = $this->getTokens();
         [$name, $maxTokens] = $this->parseKey($key);
 
@@ -120,13 +140,20 @@ class SessionTokenStorage implements TokenStorageInterface
      * Splits a key into its name and, for a stack key ("name[]" or "name[5]"), its maximum size.
      *
      * @return array{string, int|null} Name and stack size (null for a scalar key)
+     *
+     * @throws \InvalidArgumentException On a stack of zero token.
      */
     private function parseKey(?string $key): array
     {
         $key ??= $this->config->defaultKey;
 
         if (preg_match('/^(.+?)\[(\d*)\]$/D', $key, $matches)) {
-            return [$matches[1], (int) $matches[2] ?: $this->defaultMaxTokens];
+            $maxTokens = $matches[2] === '' ? $this->defaultMaxTokens : (int) $matches[2];
+            if ($maxTokens < 1) {
+                throw new \InvalidArgumentException("A stack must hold at least one token: '{$key}'.");
+            }
+
+            return [$matches[1], $maxTokens];
         }
 
         return [$key, null];
@@ -156,32 +183,40 @@ class SessionTokenStorage implements TokenStorageInterface
     /**
      * Starts the session when needed: in a long-running worker the storage outlives the request
      * it was created in, so the session cannot be started once and for all by the constructor.
+     *
+     * @throws \RuntimeException When the session cannot be started, tokens being then lost.
      */
     private function ensureSession(): void
     {
         if (session_status() === PHP_SESSION_NONE) {
             $this->applySessionConfig($this->config);
-            session_start();
+            // Strict mode: an identifier chosen by someone else is never adopted (session fixation)
+            if (!@session_start(['use_strict_mode' => true, 'use_only_cookies' => true])) {
+                // The path of the session may hold a password (redis)
+                $reason = preg_replace('/ ?\(path: .*\)/s', '', error_get_last()['message'] ?? '') ?? '';
+                throw new \RuntimeException("The session cannot be started. $reason");
+            }
         }
     }
+
     private function applySessionConfig(SessionConfig $config): void
     {
         if ($config->name !== null) {
             session_name($config->name);
         }
 
-        if ($config->savePath !== null) {
-            $resolved = realpath($config->savePath);
-            if ($resolved === false || !is_dir($resolved) || !is_writable($resolved)) {
-                throw new \InvalidArgumentException(
-                    sprintf("Invalid session save path: '%s'.", $config->savePath)
-                );
-            }
-            session_save_path($resolved);
-        }
-
         if ($config->moduleName !== null) {
             session_module_name($config->moduleName);
+        }
+
+        if ($config->savePath !== null) {
+            // "files" also accepts "depth;/path" and "depth;mode;/path"
+            $directory = substr($config->savePath, (int) strrpos(';' . $config->savePath, ';'));
+            if (session_module_name() === self::FILES_MODULE && (!is_dir($directory) || !is_writable($directory))) {
+                // The path of another module may hold a password: never put it in a message
+                throw new \InvalidArgumentException(sprintf("Invalid session save path: '%s'.", $directory));
+            }
+            session_save_path($config->savePath);
         }
 
         if ($config->cacheLimiter !== null) {
@@ -192,8 +227,15 @@ class SessionTokenStorage implements TokenStorageInterface
             session_cache_expire($config->cacheExpire);
         }
 
-        $cookieOptions = [];
-
+        $cookieOptions = [
+            'httponly' => $config->cookieHttponly ?? true,
+            'samesite' => $config->cookieSamesite
+                ?? match (strtolower((string) ini_get('session.cookie_samesite'))) {
+                    'strict' => 'Strict',
+                    'none' => 'None',
+                    default => 'Lax',
+                },
+        ];
         if ($config->cookieLifetime !== null) {
             $cookieOptions['lifetime'] = $config->cookieLifetime;
         }
@@ -206,16 +248,8 @@ class SessionTokenStorage implements TokenStorageInterface
         if ($config->cookieSecure !== null) {
             $cookieOptions['secure'] = $config->cookieSecure;
         }
-        if ($config->cookieHttponly !== null) {
-            $cookieOptions['httponly'] = $config->cookieHttponly;
-        }
-        if ($config->cookieSamesite !== null) {
-            $cookieOptions['samesite'] = $config->cookieSamesite;
-        }
 
-        if ($cookieOptions !== []) {
-            session_set_cookie_params($cookieOptions);
-        }
+        session_set_cookie_params($cookieOptions);
     }
 
     /**
@@ -262,6 +296,8 @@ class SessionTokenStorage implements TokenStorageInterface
      */
     private function setTokens(array $tokens): void
     {
+        $this->ensureSession();
+
         $_SESSION[$this->config->sessionKey] = $tokens;
     }
 }
