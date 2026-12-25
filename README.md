@@ -29,12 +29,11 @@ use G\Csrf\TokenStorage\SessionConfig;
 use G\Csrf\TokenStorage\SessionTokenStorage;
 
 $storage = new SessionTokenStorage(new SessionConfig(
-    name: '__Secure-app_session',
+    name: '__Host-app_session',
     savePath: '/var/lib/php/sessions/myapp',
     cacheLimiter: 'nocache',
     cookieLifetime: 0,
     cookiePath: '/',
-    cookieDomain: 'example.com',
     cookieSecure: true,
     cookieHttponly: true,
     cookieSamesite: 'Strict',
@@ -49,7 +48,7 @@ The session key names are also configurable:
 new SessionTokenStorage(new SessionConfig(sessionKey: '_app_csrf', defaultKey: '_global'));
 ```
 
-> Session settings are applied **only when the session is not yet active**. If you start the session yourself before instantiation, the session settings are ignored (the session is already configured).
+> Session settings are applied **only when the session is not yet active**. If you start the session yourself before the first use, the session settings are ignored (the session is already configured).
 >
 > The session is checked again on every operation: in a long-running worker (FrankenPHP worker mode…), the same storage instance reopens the session of each new request by itself.
 
@@ -68,31 +67,31 @@ new SessionTokenStorage(new SessionConfig(sessionKey: '_app_csrf', defaultKey: '
 | `cookiePath` | `session_set_cookie_params()` | `null` *(skip)* |
 | `cookieDomain` | `session_set_cookie_params()` | `null` *(skip)* |
 | `cookieSecure` | `session_set_cookie_params()` | `null` *(skip)* |
-| `cookieHttponly` | `session_set_cookie_params()` | `null` *(skip)* |
-| `cookieSamesite` | `session_set_cookie_params()` | `null` *(skip)* |
+| `cookieHttponly` | `session_set_cookie_params()` | `null` *(`true`)* |
+| `cookieSamesite` | `session_set_cookie_params()` | `null` *(php.ini, or `Lax` when empty)* |
 
 ---
 
 ## Manual Session Configuration
 
-`SessionTokenStorage` calls `session_start()` automatically if no session is active. This is convenient but **not recommended in production** : calling `session_start()` without options uses PHP's defaults, which are often too permissive.
+`SessionTokenStorage` starts the session by itself on its first use, in strict mode (an identifier chosen by an attacker is never adopted), with an `HttpOnly` and `SameSite=Lax` cookie. Only `cookieSecure` is left to you, since the package cannot know whether your site runs over HTTPS: set it to `true` in production. A session which cannot be started (headers already sent, unwritable directory) throws a `RuntimeException`: generate the tokens **before** any output, not in the middle of a page already being sent.
 
-For better security, start the session yourself **before** instantiating the storage, using the PHP session configuration functions:
+You may also start the session yourself **before** using the storage:
 
 ```php
-session_name('__Secure-app_session');
+session_name('__Host-app_session'); // __Host-: HTTPS, path "/" and no domain, so no subdomain can set it
 
 session_save_path('/var/lib/php/sessions/myapp'); // isolated from other apps on the server
 
 session_set_cookie_params([
     'lifetime' => 0,          // session cookie (expires on browser close)
     'path'     => '/',
-    'domain'   => 'example.com',
     'secure'   => true,       // HTTPS only
     'httponly' => true,       // not accessible via JavaScript
     'samesite' => 'Strict',   // blocks cross-site requests entirely
 ]);
 
+ini_set('session.use_strict_mode', '1');
 session_start();
 ```
 
@@ -107,23 +106,19 @@ When a session is already active, `SessionTokenStorage` skips its own `session_s
 ```php
 use G\Csrf\CsrfManager;
 use G\Csrf\TokenGenerator\RandomTokenGenerator;
+use G\Csrf\TokenStorage\SessionConfig;
 use G\Csrf\TokenStorage\SessionTokenStorage;
-
-// Recommended: configure and start the session before instantiation
-session_set_cookie_params(['secure' => true, 'httponly' => true, 'samesite' => 'Strict']);
-session_start();
 
 $csrf = new CsrfManager(
     new RandomTokenGenerator(),
-    new SessionTokenStorage()
+    new SessionTokenStorage(new SessionConfig(cookieSecure: true)) // HTTPS
 );
-
 // Generate a token and embed it in a form
 $token = $csrf->generateToken('contact_form');
 echo '<input type="hidden" name="csrf_token" value="' . htmlspecialchars($token) . '">';
 
 // Validate on form submission (token is consumed on first use)
-if ($csrf->isValid($_POST['csrf_token'], 'contact_form')) {
+if ($csrf->isValid((string) ($_POST['csrf_token'] ?? ''), 'contact_form')) {
     // Valid - process the form
 }
 ```
@@ -186,6 +181,7 @@ Same behavior as `name[]` with an explicit maximum size.
 | `generateToken(?string $key): string` | Generate a token, store it, and return it |
 | `isValid(string $token, ?string $key): bool` | Validate a token and consume it if valid |
 | `getToken(?string $key): ?string` | Retrieve the current token without consuming it |
+| `clear(): void` | Forget every token: call it when the user **logs in or out** |
 
 ### `SessionTokenStorage`
 
@@ -193,7 +189,7 @@ Same behavior as `name[]` with an explicit maximum size.
 new SessionTokenStorage(
     config: new SessionConfig(), // storage keys and session settings
     defaultMaxTokens: 10,   // default stack size for name[] syntax
-    ttl: 1800               // token lifetime in seconds (default: 30 min)
+    ttl: 1440               // token lifetime in seconds (default: 24 min, as session.gc_maxlifetime)
 )
 ```
 
@@ -204,8 +200,9 @@ new SessionTokenStorage(
 | `hasToken(string $token, ?string $key): bool` | Check if a token exists (timing-safe) |
 | `deleteToken(string $token, ?string $key): void` | Delete a token (only if the value matches) |
 | `consumeToken(string $token, ?string $key): bool` | Check and delete a token in one step |
+| `clear(): void` | Delete every token |
 
-A name is either a single token or a stack, never both: using `'form[]'` while `'form'` holds a single token throws a `LogicException`.
+A name is either a single token or a stack, never both: using `'form[]'` while `'form'` holds a single token, or the reverse, throws a `LogicException`. A session keeps the 100 names used most recently.
 
 Expired tokens are cleaned up automatically on every operation.
 
@@ -232,7 +229,7 @@ use G\Csrf\TokenStorage\TokenStorageInterface;
 
 class RedisTokenStorage implements TokenStorageInterface
 {
-    // implement setToken, getToken, hasToken, deleteToken, consumeToken
+    // implement setToken, getToken, hasToken, deleteToken, consumeToken, clear
 }
 
 $csrf = new CsrfManager(new RandomTokenGenerator(), new RedisTokenStorage(...));
@@ -249,6 +246,7 @@ $csrf = new CsrfManager(new RandomTokenGenerator(), new RedisTokenStorage(...));
 | Single-use enforcement | Token is deleted immediately after successful validation |
 | Automatic expiry | TTL stored alongside each token; expired tokens removed on every operation |
 | Stack overflow prevention | Oldest tokens pruned when stack limit is reached |
+| Session fixation | Strict mode; `clear()` drops the tokens obtained before a login, where the application must also call `session_regenerate_id(true)` |
 | Minimum entropy | Tokens shorter than 32 hex characters are refused |
 
 Out of scope, left to the application: rate limiting of failed attempts and logging of CSRF failures (wrap `CsrfManager` or handle `CsrfTokenMismatchException`).
@@ -257,21 +255,27 @@ Out of scope, left to the application: rate limiting of failed attempts and logg
 
 ## AJAX Usage
 
-Include the token in the request body or a custom header:
-
-```js
-fetch('/api/action', {
-    method: 'POST',
-    headers: { 'X-CSRF-Token': document.querySelector('[name=csrf_token]').value },
-});
-```
+Tokens are single-use: the server has to give the next one with each response, otherwise the second call fails.
 
 ```php
-$token = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? '';
-if (!$csrf->isValid($token, 'api_action')) {
+// The page: <meta name="csrf-token" content="<?= htmlspecialchars($csrf->generateToken('api[]')) ?>">
+
+if (!$csrf->isValid($_SERVER['HTTP_X_CSRF_TOKEN'] ?? '', 'api[]')) {
     http_response_code(403);
     exit;
 }
+
+header('X-CSRF-Token: ' . $csrf->generateToken('api[]')); // for the next call
+```
+
+```js
+const meta = document.querySelector('meta[name=csrf-token]');
+
+const response = await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': meta.content },
+});
+meta.content = response.headers.get('X-CSRF-Token') ?? meta.content;
 ```
 
 ---
@@ -300,13 +304,11 @@ All other methods (`GET`, `HEAD`, `OPTIONS`, …) pass through without any check
 ```php
 use G\Csrf\CsrfManager;
 use G\Csrf\TokenGenerator\RandomTokenGenerator;
+use G\Csrf\TokenStorage\SessionConfig;
 use G\Csrf\TokenStorage\SessionTokenStorage;
 use G\Csrf\Middleware\CsrfMiddleware;
 
-session_set_cookie_params(['secure' => true, 'httponly' => true, 'samesite' => 'Strict']);
-session_start();
-
-$csrf = new CsrfManager(new RandomTokenGenerator(), new SessionTokenStorage());
+$csrf = new CsrfManager(new RandomTokenGenerator(), new SessionTokenStorage(new SessionConfig(cookieSecure: true)));
 $middleware = new CsrfMiddleware($csrf);
 ```
 
@@ -339,7 +341,11 @@ The middleware reads the token key from the PSR-7 request attribute `CsrfMiddlew
 $request = $request->withAttribute(CsrfMiddleware::TOKEN_KEY_ATTRIBUTE, 'checkout');
 ```
 
-If the attribute is absent or not a string, the middleware falls back to `null` (unnamed token slot).
+If the attribute is absent or not a string, the middleware falls back to `null` (unnamed token slot): a single token, so that opening a second tab invalidates the form of the first one. For a whole site, make the default slot a stack:
+
+```php
+$storage = new SessionTokenStorage(new SessionConfig(defaultKey: '_page[]'), defaultMaxTokens: 20);
+```
 
 ### Custom Failure Handler
 
